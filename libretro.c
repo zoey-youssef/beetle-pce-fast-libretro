@@ -16,6 +16,7 @@
 
 #include "mednafen/pce_fast/pce.h"
 #include "mednafen/pce_fast/vdc.h"
+#include "mednafen/pce_fast/gth_line_log.h"
 #include "mednafen/pce_fast/psg.h"
 #include "mednafen/pce_fast/input.h"
 #include "mednafen/pce_fast/huc.h"
@@ -2817,7 +2818,8 @@ bool retro_unserialize(const void *data, size_t size)
 
 /* gth fork: read-only views of video state for game-transformer-harness, outside
  * libretro.h's ids (its RETRO_MEMORY_MASK leaves the bits above the low byte to cores).
- * The harness's docs/libretro.md ("Private memory ids") documents each id's layout. None
+ * The harness's docs/libretro.md ("Private memory ids") documents each id's layout, and
+ * gth_line_log.h defines the line log's (GTH_MEMORY_LINE_LOG, from mednafen/pce_fast/vdc.c). None
  * is in the savestate, so state sizes and formats are unchanged. */
 #define GTH_MEMORY_PCE_SAT       0x47540020u /* vdc->SAT: 256 host-order u16 words, 512 B */
 #define GTH_MEMORY_PCE_PALETTE   0x47540021u /* vce.color_table: 512 host-order u16, 1024 B */
@@ -2877,6 +2879,8 @@ void *retro_get_memory_data(unsigned type)
             return NULL;
          gth_pack_pce_registers();
          return gth_pce_registers;
+      case GTH_MEMORY_LINE_LOG:
+         return VDC_LogData();
       case RETRO_MEMORY_ROM:
          return ROMSpace;
       default:
@@ -2904,6 +2908,8 @@ size_t retro_get_memory_size(unsigned type)
          return vdc ? sizeof(vce.color_table) : 0;
       case GTH_MEMORY_PCE_REGISTERS:
          return vdc ? GTH_PCE_REGISTERS_SIZE : 0;
+      case GTH_MEMORY_LINE_LOG:
+         return VDC_LogSize();
       case RETRO_MEMORY_ROM:
          return (0x88 * 8192 + 8192);  // TODO: dynamic based on loaded content?
       default:

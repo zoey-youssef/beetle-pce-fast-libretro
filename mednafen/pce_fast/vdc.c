@@ -36,6 +36,7 @@ The spectrum peaked at 15734 Hz.  21477272.727272... / 3 / 15734 = 455.00(CPU cy
 #include "pcecd.h"
 #include "../settings.h"
 #include "../state_helpers.h"
+#include "gth_line_log.h"
 
 static uint16 systemColorMap16[2][512];	// 0 = normal, 1 = strip colorburst
 static uint32 userle; // User layer enable.
@@ -61,6 +62,96 @@ static unsigned int VBlankFL;
 vce_t vce;
 
 vdc_t *vdc = NULL;
+
+/* gth fork: the line log (gth_line_log.h). It only watches: nothing here changes emulation, and
+ * none of it is in a savestate. Row r is the line at frame_counter 14 + r, row r of the picture
+ * when pce_fast.slstart is 0. */
+#define LOG_FIRST_LINE 14
+#define LOG_ROWS       249   /* to line 262, the last of a 263-line frame */
+#define LOG_FIELDS     16    /* filled in by LogLine; the harness's docs/libretro.md lists them */
+#define LOG_CAPACITY   65535 /* as many as a count can hold */
+
+static struct
+{
+   gth_log_header header;
+   uint16_t registers[LOG_ROWS][LOG_FIELDS];
+   gth_log_line_info lines[LOG_ROWS];
+   uint16 palette_copy[0x200];
+   uint16 vram_copy[0x8000];
+   gth_log_entry palette_writes[LOG_CAPACITY];
+   gth_log_entry vram_writes[LOG_CAPACITY];
+} line_log;
+
+static unsigned int log_line;       /* the line being run, and its first CPU cycle */
+static int32 log_line_start;
+
+void VDC_LogReset(void)
+{
+   gth_log_header *log = &line_log.header;
+   if (!log->magic)
+   {
+      gth_log_init(log, sizeof(line_log), LOG_FIRST_LINE, LOG_ROWS, LOG_FIELDS,
+                   line_log.registers[0], line_log.lines);
+      gth_log_init_memory(log, GTH_LOG_PALETTE, sizeof(line_log.palette_copy),
+                          line_log.palette_copy, line_log.palette_writes, LOG_CAPACITY);
+      gth_log_init_memory(log, GTH_LOG_VRAM, sizeof(line_log.vram_copy), line_log.vram_copy,
+                          line_log.vram_writes, LOG_CAPACITY);
+   }
+   gth_log_reset(log);
+}
+
+void *VDC_LogData(void)
+{
+   if (!vdc)
+      return NULL;
+   if (!line_log.header.magic)
+      VDC_LogReset();
+   return &line_log;
+}
+
+size_t VDC_LogSize(void)
+{
+   return vdc ? sizeof(line_log) : 0;
+}
+
+/* A word of the memory changed from `old` to `value`, or was written with what it had. */
+static INLINE void LogWrite(int memory, unsigned int index, uint16 old, uint16 value)
+{
+   static const int divider[3] = { 4, 3, 2 }; /* master clocks per pixel, by dot clock */
+   int32 cycles;
+
+   if (old == value || !line_log.header.started)
+      return;
+   cycles = HuCPU.timestamp - log_line_start;
+   if (cycles < 0)
+      cycles = 0;
+   /* A CPU cycle is 3 master clocks */
+   gth_log_write(&line_log.header, memory, log_line,
+                 cycles / pce_overclocked * 3 / divider[vce.dot_clock], index, value);
+}
+
+/* The line was just drawn, or blanked, from the current registers and memory. */
+static void LogLine(bool displayed, unsigned int display_line)
+{
+   uint16_t *row = gth_log_line(&line_log.header, (int)log_line - LOG_FIRST_LINE);
+   if (!row)
+      return;
+   row[0] = vdc->CR;
+   row[1] = vdc->RCR;
+   row[2] = vdc->BXR;
+   row[3] = vdc->BYR;
+   row[4] = vdc->MWR;
+   row[5] = vdc->HSR;
+   row[6] = vdc->HDR;
+   row[7] = vdc->VSR;
+   row[8] = vdc->VDR;
+   row[9] = vdc->VCR;
+   row[10] = vdc->BG_XOffset;
+   row[11] = vdc->BG_YOffset;
+   row[12] = (vdc->burst_mode ? 4 : 0) | (displayed ? 8 : 0);
+   row[13] = display_line;
+   row[14] = vce.CR;
+}
 
 #define MAKECOLOR_PCE(val) ((((val & 0x038) >> 3) << 13)|(((((val & 0x038) >> 3) & 0x6) << 10) | (((val & 0x1c0) >> 6) << 8) | (((val & 0x1c0) >> 6) << 5) | ((val & 0x007) << 2) | ((val & 0x007) >> 1)))
 
@@ -320,17 +411,23 @@ DECLFR(VCE_Read)
 
 DECLFW(VCE_Write)
 {
+   uint16 old;
+
    switch(A&0x7)
    {
       case 0: SetVCECR(V); break;
       case 2: vce.ctaddress &= 0x100; vce.ctaddress |= V; break;
       case 3: vce.ctaddress &= 0x0FF; vce.ctaddress |= (V & 1) << 8; break;
-      case 4: vce.color_table[vce.ctaddress & 0x1FF] &= 0x100;
+      case 4: old = vce.color_table[vce.ctaddress & 0x1FF];
+              vce.color_table[vce.ctaddress & 0x1FF] &= 0x100;
               vce.color_table[vce.ctaddress & 0x1FF] |= V;
+              LogWrite(GTH_LOG_PALETTE, vce.ctaddress & 0x1FF, old, vce.color_table[vce.ctaddress & 0x1FF]);
               FixPCache(vce.ctaddress & 0x1FF);
               break;
-      case 5: vce.color_table[vce.ctaddress & 0x1FF] &= 0xFF;
+      case 5: old = vce.color_table[vce.ctaddress & 0x1FF];
+              vce.color_table[vce.ctaddress & 0x1FF] &= 0xFF;
               vce.color_table[vce.ctaddress & 0x1FF] |= (V & 1) << 8;
+              LogWrite(GTH_LOG_PALETTE, vce.ctaddress & 0x1FF, old, vce.color_table[vce.ctaddress & 0x1FF]);
               FixPCache(vce.ctaddress & 0x1FF);
               vce.ctaddress++;
               break;
@@ -360,6 +457,7 @@ static void DoDMA(vdc_t *vdc)
       {
          if(vdc->DESR < VRAM_Size)
          {
+            LogWrite(GTH_LOG_VRAM, vdc->DESR, vdc->VRAM[vdc->DESR], vdc->DMAReadBuffer);
             vdc->VRAM[vdc->DESR] = vdc->DMAReadBuffer;
             FixTileCache(vdc, vdc->DESR);
             vdc->spr_tile_clean[vdc->DESR >> 6] = 0;
@@ -411,6 +509,7 @@ DECLFW(VDC_Write)
                                     while(vdc->DMARunning)
                                        DoDMA(vdc);
 
+                                    LogWrite(GTH_LOG_VRAM, vdc->MAWR, vdc->VRAM[vdc->MAWR], (V << 8) | vdc->write_latch);
                                     vdc->VRAM[vdc->MAWR] = (V << 8) | vdc->write_latch;
                                     FixTileCache(vdc, vdc->MAWR);
                                     vdc->spr_tile_clean[vdc->MAWR >> 6] = 0;
@@ -783,6 +882,8 @@ void VDC_RunFrame(EmulateSpecStruct *espec, bool IsHES)
    if (defined_width[1] != MDFN_GetSettingUI("pce_fast.hoverscan"))
       defined_width[1] = MDFN_GetSettingUI("pce_fast.hoverscan");
 	
+   VDC_LogReset();
+
    do
    {
       const bool SHOULD_DRAW = (!skip && (int)frame_counter >= (DisplayRect->y + 14) && (int)frame_counter < (DisplayRect->y + DisplayRect->h + 14));
@@ -798,6 +899,9 @@ void VDC_RunFrame(EmulateSpecStruct *espec, bool IsHES)
          if(VBlankFL > 261)
             VBlankFL = 261;
       }
+
+      log_line = frame_counter;
+      log_line_start = HuCPU.previous_next_user_event;
 
       need_vbi[0] = need_vbi[1] = 0;
 
@@ -847,8 +951,12 @@ void VDC_RunFrame(EmulateSpecStruct *espec, bool IsHES)
 
          if(vdc->display_counter == (VDS + VSW))
          {
+            const void *const memories[GTH_LOG_MEMORIES] = { vce.color_table, vdc->VRAM, NULL, NULL };
+
             vdc->burst_mode = !(vdc->CR & 0xC0);
             vdc->RCRCount = 0;
+
+            gth_log_start(&line_log.header, memories);
          }
 
          if(!vdc->burst_mode && vdc->display_counter >= (VDS + VSW) && vdc->display_counter < (VDS + VSW + VDW + 1))
@@ -1010,6 +1118,11 @@ void VDC_RunFrame(EmulateSpecStruct *espec, bool IsHES)
             //else if(target_ptr16)
             DrawOverscan(vdc, target_ptr16, DisplayRect, true, 0, 0);
          }
+      }
+
+      {
+         const bool displayed = vdc->display_counter >= (VDS + VSW) && vdc->display_counter < (VDS + VSW + VDW + 1);
+         LogLine(displayed, displayed ? vdc->display_counter - (VDS + VSW) : 0);
       }
 
       if((vdc->CR & 0x08) && need_vbi[0])
@@ -1181,6 +1294,10 @@ int VDC_StateAction(StateMem *sm, int load, int data_only)
       if(load)
       {
          int x;
+
+         /* The line log is of a frame the loaded state knows nothing about */
+         VDC_LogReset();
+
          for(x = 0; x < VRAM_Size; x++)
          {
             FixTileCache(vdc, x);

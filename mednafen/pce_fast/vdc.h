@@ -159,6 +159,12 @@ static INLINE uint8 VDC_Read(unsigned int A)
 
 DECLFW(VCE_Write);
 
+/* gth fork: what the last frame changed partway down, as gth_line_log.h describes: NULL and 0
+ * before a game is loaded. VDC_LogReset empties it. */
+void *VDC_LogData(void);
+size_t VDC_LogSize(void);
+void VDC_LogReset(void);
+
 void VDC_Init(void) MDFN_COLD;
 void VDC_Close(void) MDFN_COLD;
 void VDC_Reset(void) MDFN_COLD;
